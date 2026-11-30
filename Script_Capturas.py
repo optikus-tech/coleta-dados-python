@@ -4,6 +4,9 @@ from decimal import Decimal, ROUND_HALF_UP
 import os
 from statistics import mean
 import time
+import threading
+from queue import Queue
+
 
 import mysql.connector as mysql
 from mysql.connector import Error as MySQLError
@@ -19,14 +22,18 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 DB_CONFIG = {
     "host": "127.0.0.1",
     "port": 3306,
-    "user": "aluno",
-    "password": "Seg2805/rocha",
+    "user": "root",
+    "password": "root",
     "database": "optikus",
 }
 
 # Deve corresponder exatamente ao equipamento.numero_serie no banco.
 # Configure um número de série diferente em cada servidor.
 NUMERO_SERIE = "LEGADO-SRV-1"
+
+INTERVALO_RELATORIO = 120
+SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
+SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", "C0CMBTJ4P1R")
 
 INTERVALO_SEGUNDOS = 60
 TIPOS_METRICAS = ("CPU", "Memoria", "Disco")
@@ -292,6 +299,50 @@ def gerar_relatorio(historico):
 
   pdf.build(conteudo)
   print(f"Relatório gerado em: {os.path.abspath(arquivo)}")
+  return arquivo
+
+
+
+def enviar_relatorio_slack(arquivo):
+  if not SLACK_BOT_TOKEN or not SLACK_CHANNEL_ID:
+    raise RuntimeError("Configure SLACK_BOT_TOKEN e SLACK_CHANNEL_ID.")
+  from slack_sdk import WebClient
+  cliente = WebClient(token=SLACK_BOT_TOKEN, timeout=30)
+  cliente.files_upload_v2(
+      channel=SLACK_CHANNEL_ID,
+      file=arquivo,
+      title=os.path.basename(arquivo),
+      initial_comment=f"Relatório de monitoramento - {NUMERO_SERIE}",
+  )
+  print("Relatório enviado ao Slack.")
+
+
+def processar_relatorios(fila):
+  while True:
+    historico = fila.get()
+    try:
+      if historico is None:
+        return
+      arquivo = gerar_relatorio(historico)
+      if arquivo:
+        enviar_relatorio_slack(arquivo)
+    except Exception as erro:
+      print(f"Erro no relatório ou envio ao Slack: {erro}")
+    finally:
+      fila.task_done()
+
+
+def agendar_relatorios(parar, trava, janela, fila):
+  proximo = time.monotonic() + INTERVALO_RELATORIO
+  while not parar.wait(max(0, proximo - time.monotonic())):
+    with trava:
+      lote = janela[:]
+      janela.clear()
+    if lote:
+      fila.put(lote)
+    else:
+      print("Período sem capturas salvas; relatório não gerado.")
+    proximo += INTERVALO_RELATORIO
 
 
 def main():
@@ -302,6 +353,16 @@ def main():
   )
 
   historico_capturas = []
+  janela = []
+  trava = threading.Lock()
+  parar = threading.Event()
+  fila = Queue()
+  trabalhador = threading.Thread(target=processar_relatorios, args=(fila,))
+  agendador = threading.Thread(
+      target=agendar_relatorios, args=(parar, trava, janela, fila)
+  )
+  trabalhador.start()
+  agendador.start()
 
   while True:
     try:
@@ -323,10 +384,17 @@ def main():
         }
 
       historico_capturas.append(registro_ciclo)
+      with trava:
+        janela.append(registro_ciclo)
 
     except KeyboardInterrupt:
       print("\nMonitoramento encerrado pelo usuário.")
-      gerar_relatorio(historico_capturas)
+      parar.set()
+      agendador.join()
+      if historico_capturas:
+        fila.put(historico_capturas[:])
+      fila.put(None)
+      trabalhador.join()
       break
 
     except (
