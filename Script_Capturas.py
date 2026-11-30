@@ -5,7 +5,9 @@ import os
 from statistics import mean
 import time
 import threading
+import io
 from queue import Queue
+
 
 
 import mysql.connector as mysql
@@ -188,10 +190,10 @@ def salvar_capturas(valores):
 def gerar_relatorio(historico):
   if not historico:
     print("Nenhuma captura realizada para gerar relatório.")
-    return
+    return None, None
 
-  os.makedirs("relatorios", exist_ok=True)
-  arquivo = f"relatorios/relatorio_{NUMERO_SERIE}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+  nome_arquivo = f"relatorio_{NUMERO_SERIE}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+  arquivo = io.BytesIO()
 
   pdf = SimpleDocTemplate(arquivo)
   estilos = getSampleStyleSheet()
@@ -298,37 +300,53 @@ def gerar_relatorio(historico):
   )
 
   pdf.build(conteudo)
-  print(f"Relatório gerado em: {os.path.abspath(arquivo)}")
-  return arquivo
+  arquivo.seek(0)
+  print("Relatório gerado temporariamente na memória.")
+  return arquivo, nome_arquivo
 
 
 
-def enviar_relatorio_slack(arquivo):
+def enviar_relatorio_slack(arquivo, nome_arquivo):
   if not SLACK_BOT_TOKEN or not SLACK_CHANNEL_ID:
     raise RuntimeError("Configure SLACK_BOT_TOKEN e SLACK_CHANNEL_ID.")
+
   from slack_sdk import WebClient
   cliente = WebClient(token=SLACK_BOT_TOKEN, timeout=30)
+
+  arquivo.seek(0)
+
   cliente.files_upload_v2(
       channel=SLACK_CHANNEL_ID,
       file=arquivo,
-      title=os.path.basename(arquivo),
+      filename=nome_arquivo,
+      title=nome_arquivo,
       initial_comment=f"Relatório de monitoramento - {NUMERO_SERIE}",
   )
+
   print("Relatório enviado ao Slack.")
 
 
 def processar_relatorios(fila):
   while True:
     historico = fila.get()
+    arquivo = None
+
     try:
       if historico is None:
         return
-      arquivo = gerar_relatorio(historico)
+
+      arquivo, nome_arquivo = gerar_relatorio(historico)
+
       if arquivo:
-        enviar_relatorio_slack(arquivo)
+        enviar_relatorio_slack(arquivo, nome_arquivo)
+
     except Exception as erro:
       print(f"Erro no relatório ou envio ao Slack: {erro}")
+
     finally:
+      if arquivo is not None:
+        arquivo.close()
+
       fila.task_done()
 
 
