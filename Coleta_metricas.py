@@ -1,5 +1,3 @@
-
-
 import subprocess
 import sys
 import os
@@ -32,7 +30,7 @@ DB_CONFIG = {
     "host": "127.0.0.1",
     "port": 3306,
     "user": "root",
-    "password": "root",
+    "password": "",
     "database": "optikus",
 }
 
@@ -44,7 +42,7 @@ INTERVALO_RELATORIO = 120
 SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", "C0CMBTJ4P1R")
 
-INTERVALO_SEGUNDOS = 60
+INTERVALO_SEGUNDOS = 10
 TIPOS_METRICAS = ("CPU", "Memoria", "Disco")
 CENTESIMO = Decimal("0.01")
 
@@ -475,9 +473,40 @@ INTERVALO_RELATORIO = 20
 SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", "C0CMBTJ4P1R")
 
-LIMITE_PROCESSOS = 5
+CPU_CONFIG = {
+    "LIMIAR_NUCLEO_ALTO_PCT": Decimal("80.00"),
+    "LIMIAR_PICO_CPU_PCT": Decimal("80.00"),
+    "CPU": {
+        "REGRA_A_USO_MIN": Decimal("85.00"),
+        "REGRA_A_FREQ_REL_MIN": Decimal("80.00"),
+        "REGRA_A_NUCLEOS_80_MIN": Decimal("50.00"),
+        "REGRA_A_CONSECUTIVAS": 2,
+        "FREQ_BAIXA_USO_MIN": Decimal("80.00"),
+        "FREQ_BAIXA_REL_MAX": Decimal("60.00"),
+        "FREQ_BAIXA_CONSECUTIVAS": 2,
+        "NUCLEO_ISOLADO_QTD": 1,
+        "NUCLEO_ISOLADO_CONSECUTIVAS_X": 3,
+        "CARGA_ELEVADA_USO_MIN": Decimal("70.00"),
+        "CARGA_ELEVADA_USO_MAX": Decimal("85.00"),
+        "CARGA_ELEVADA_NUCLEOS_80_MIN": Decimal("25.00"),
+        "CARGA_ELEVADA_NUCLEOS_80_MAX": Decimal("50.00"),
+        "CARGA_ELEVADA_CONSECUTIVAS": 2,
+        "NORMAL_USO_MAX": Decimal("70.00"),
+        "NORMAL_NUCLEOS_80_MAX": Decimal("25.00"),
+        "BOOST_SAUDAVEL_FREQ_REL_MIN": Decimal("80.00"),
+    },
+    "PROCESSOS": {
+        "ATENCAO_USO_MIN_X1": Decimal("15.00"),
+        "ATENCAO_CONSECUTIVAS_Y1": 3,
+        "CRITICO_USO_MIN_X2": Decimal("40.00"),
+        "CRITICO_CONSECUTIVAS_Y2": 5,
+        "LIMITE_RANKING": 5,
+    },
+}
+
+LIMITE_PROCESSOS = CPU_CONFIG["PROCESSOS"]["LIMITE_RANKING"]
 LIMITE_CAPTURAS_CONSECUTIVAS = 5
-LIMIAR_NUCLEO_ALTO = Decimal("80.00")
+LIMIAR_NUCLEO_ALTO = CPU_CONFIG["LIMIAR_NUCLEO_ALTO_PCT"]
 CENTESIMO = Decimal("0.01")
 NUM_CPUS_LOGICOS = p.cpu_count(logical=True) or 1
 NUM_CPUS_FISICOS = p.cpu_count(logical=False) or NUM_CPUS_LOGICOS
@@ -487,6 +516,8 @@ CRITICIDADES_RISCO = {
     "CRÍTICO",
     "CRITICA",
     "CRÍTICA",
+    "CRITICO / INVESTIGAR",
+    "CRÍTICO / INVESTIGAR",
     "CRITICA / INVESTIGAR",
     "CRÍTICA / INVESTIGAR",
     "ALERTA",
@@ -499,8 +530,41 @@ def arredondar(valor):
     return Decimal(str(valor)).quantize(CENTESIMO, rounding=ROUND_HALF_UP)
 
 
+def limitar_intervalo(valor, minimo, maximo):
+    return arredondar(max(float(minimo), min(float(maximo), float(valor))))
+
+
 def limitar_pct(valor):
-    return arredondar(max(0.0, min(100.0, float(valor))))
+    return limitar_intervalo(valor, 0.0, 100.0)
+
+
+def formatar_pt(valor, casas=1):
+    if valor is None:
+        return "indisponível"
+    return f"{float(valor):.{casas}f}".replace(".", ",")
+
+
+def gerar_rotulos_nucleos(total_nucleos):
+    try:
+        total = max(0, int(total_nucleos or 0))
+    except (TypeError, ValueError):
+        total = 0
+    digitos = 3 if total >= 100 else 2
+    return [f"C{i:0{digitos}d}" for i in range(total)]
+
+
+def obter_load_1m():
+    for leitor in (getattr(p, "getloadavg", None), getattr(os, "getloadavg", None)):
+        if callable(leitor):
+            try:
+                carga = leitor()
+                if carga and len(carga) >= 1 and carga[0] is not None:
+                    val = Decimal(str(carga[0]))
+                    if val.is_finite() and val >= Decimal("0.00"):
+                        return arredondar(val)
+            except (AttributeError, OSError, p.Error, ValueError, TypeError, ArithmeticError):
+                continue
+    return None
 
 
 def obter_info_hardware():
@@ -556,15 +620,43 @@ def obter_info_hardware():
     }
 
 
-def obter_nucleo(proc):
+def obter_nucleo(proc, total_nucleos=None):
+    try:
+        total = max(1, int(total_nucleos or NUM_CPUS_LOGICOS or 1))
+    except (TypeError, ValueError):
+        total = max(1, NUM_CPUS_LOGICOS)
+    digitos = 3 if total >= 100 else 2
     if hasattr(proc, "cpu_num"):
         try:
             n = proc.cpu_num()
             if n is not None and n >= 0:
-                return f"C{n:02d}"
+                return f"C{n:0{digitos}d}"
         except (p.NoSuchProcess, p.AccessDenied, AttributeError):
             pass
-    return f"C{proc.pid % NUM_CPUS_LOGICOS:02d}"
+    return f"C{proc.pid % total:0{digitos}d}"
+
+
+def criar_estado_streaks():
+    return {
+        "zero": 0,
+        "critico": 0,
+        "regra_a": 0,
+        "freq_baixa_sob_carga": 0,
+        "nucleo_isolado": 0,
+        "carga_elevada": 0,
+        "processos": {},
+    }
+
+
+def garantir_estado_streaks(estado_streaks=None):
+    if not isinstance(estado_streaks, dict):
+        return criar_estado_streaks()
+    for chave in ("zero", "critico", "regra_a", "freq_baixa_sob_carga", "nucleo_isolado", "carga_elevada"):
+        valor = estado_streaks.get(chave)
+        estado_streaks[chave] = int(valor) if isinstance(valor, (int, float)) and valor >= 0 else 0
+    if not isinstance(estado_streaks.get("processos"), dict):
+        estado_streaks["processos"] = {}
+    return estado_streaks
 
 
 def classificar_uso_cpu(uso_cpu, capturas_zero=0, capturas_criticas=0):
@@ -580,15 +672,14 @@ def classificar_uso_cpu(uso_cpu, capturas_zero=0, capturas_criticas=0):
     return "CRITICA / INVESTIGAR"
 
 
-def classificar_nucleos_alta(nucleos_alta, total_nucleos):
-
+def classificar_nucleos_alta(nucleos_alta, total_nucleos, nucleo_isolado_ativo=False):
     if not total_nucleos or total_nucleos <= 0:
         return "BAIXO", Decimal("0.00")
 
     pct = limitar_pct((Decimal(nucleos_alta) / Decimal(total_nucleos)) * Decimal("100"))
-    if pct >= Decimal("50.00"):
+    if pct >= CPU_CONFIG["CPU"]["REGRA_A_NUCLEOS_80_MIN"]:
         return "CRITICO", pct
-    if pct > Decimal("25.00"):
+    if pct >= CPU_CONFIG["CPU"]["CARGA_ELEVADA_NUCLEOS_80_MIN"] or nucleo_isolado_ativo:
         return "ALERTA", pct
     return "BAIXO", pct
 
@@ -652,9 +743,331 @@ def avaliar_condicao(uso_cpu, freq_ghz, freq_max_ghz, freq_base_ghz=None, status
     return "Demanda normal com frequência intermediária", "Operação intermediária", "NORMAL"
 
 
+def avaliar_estado_cpu(
+    uso_cpu,
+    freq_relativa_pct,
+    qtd_nucleos_acima_80,
+    total_nucleos,
+    estado_streaks=None,
+    load_1m=None,
+    nucleo_isolado_rotulo=None,
+):
+    regras = CPU_CONFIG["CPU"]
+    limiar_nucleo_txt = int(CPU_CONFIG["LIMIAR_NUCLEO_ALTO_PCT"])
+    estado_streaks = garantir_estado_streaks(estado_streaks)
+
+    U = limitar_pct(uso_cpu if uso_cpu is not None else 0)
+    F = None
+    if freq_relativa_pct is not None:
+        try:
+            F = limitar_intervalo(freq_relativa_pct, 0.0, 120.0)
+        except (TypeError, ValueError):
+            F = None
+
+    try:
+        total_n = max(0, int(total_nucleos or 0))
+    except (TypeError, ValueError):
+        total_n = 0
+    try:
+        qtd_80 = max(0, int(qtd_nucleos_acima_80 or 0))
+    except (TypeError, ValueError):
+        qtd_80 = 0
+
+    N80 = limitar_pct((Decimal(qtd_80) / Decimal(total_n)) * Decimal("100")) if total_n > 0 else Decimal("0.00")
+
+    load_val = None
+    if load_1m is not None:
+        try:
+            tmp_load = Decimal(str(load_1m))
+            if tmp_load.is_finite() and tmp_load >= Decimal("0.00"):
+                load_val = arredondar(tmp_load)
+        except (ValueError, TypeError, ArithmeticError):
+            load_val = None
+
+    estado_streaks["zero"] = estado_streaks["zero"] + 1 if U <= Decimal("0.00") else 0
+    estado_streaks["critico"] = estado_streaks["critico"] + 1 if U > Decimal("80.00") else 0
+
+    eh_regra_a = (
+        U >= regras["REGRA_A_USO_MIN"]
+        and F is not None
+        and F >= regras["REGRA_A_FREQ_REL_MIN"]
+        and N80 >= regras["REGRA_A_NUCLEOS_80_MIN"]
+    )
+    eh_freq_baixa = (
+        U >= regras["FREQ_BAIXA_USO_MIN"]
+        and F is not None
+        and F < regras["FREQ_BAIXA_REL_MAX"]
+    )
+    eh_nucleo_isolado = qtd_80 == regras["NUCLEO_ISOLADO_QTD"]
+    eh_carga_elevada = (
+        (regras["CARGA_ELEVADA_USO_MIN"] <= U < regras["CARGA_ELEVADA_USO_MAX"])
+        or (regras["CARGA_ELEVADA_NUCLEOS_80_MIN"] <= N80 < regras["CARGA_ELEVADA_NUCLEOS_80_MAX"])
+    )
+
+    estado_streaks["regra_a"] = estado_streaks["regra_a"] + 1 if eh_regra_a else 0
+    estado_streaks["freq_baixa_sob_carga"] = estado_streaks["freq_baixa_sob_carga"] + 1 if eh_freq_baixa else 0
+    estado_streaks["nucleo_isolado"] = estado_streaks["nucleo_isolado"] + 1 if eh_nucleo_isolado else 0
+    estado_streaks["carga_elevada"] = estado_streaks["carga_elevada"] + 1 if eh_carga_elevada else 0
+
+    sequencias = {
+        "regra_a": estado_streaks["regra_a"],
+        "freq_baixa_sob_carga": estado_streaks["freq_baixa_sob_carga"],
+        "nucleo_isolado": estado_streaks["nucleo_isolado"],
+        "carga_elevada": estado_streaks["carga_elevada"],
+    }
+
+    if U <= Decimal("0.00") and estado_streaks["zero"] > LIMITE_CAPTURAS_CONSECUTIVAS:
+        msg_off = "Servidor Offline - Sem resposta de CPU"
+        sub_off = f"Mais de {LIMITE_CAPTURAS_CONSECUTIVAS} capturas consecutivas em 0%"
+        return {
+            "nivel": "offline",
+            "status": "OFFLINE",
+            "cpu_discretizacao": "OFFLINE",
+            "criticidade": "OFFLINE",
+            "tag_principal": msg_off,
+            "resumo_curto": sub_off,
+            "descricao": sub_off,
+            "tags": [{"nivel": "critico", "texto": msg_off, "regra": "OFFLINE", "leituras": estado_streaks["zero"]}],
+            "alertas": [{"nivel": "critico", "titulo": msg_off, "resumo": sub_off, "detalhe": sub_off, "status": "OFFLINE"}],
+            "sequencias": sequencias,
+            "nucleo_isolado_ativo": False,
+            "tem_gargalo_fila": False,
+        }
+
+    uso_txt = formatar_pt(U, 1)
+    freq_txt = formatar_pt(F, 1) if F is not None else "indisponível"
+    n80_txt = formatar_pt(N80, 1)
+    load_txt = formatar_pt(load_val, 1) if load_val is not None else None
+
+    tem_gargalo_fila = load_val is not None and total_n > 0 and load_val > Decimal(total_n)
+
+    tags = []
+    alertas = []
+
+    if sequencias["regra_a"] >= regras["REGRA_A_CONSECUTIVAS"]:
+        texto_tag = "Possível gargalo de CPU" if tem_gargalo_fila else "Alta demanda e saturação de núcleos"
+        resumo = (
+            "Fila acima dos núcleos sob alta carga. Investigar gargalo."
+            if tem_gargalo_fila
+            else "CPU alta, clock elevado e maioria dos núcleos saturados."
+        )
+        detalhe = (
+            f"Uso geral em {uso_txt}%, frequência em {freq_txt}% do máximo, {n80_txt}% dos núcleos acima de {limiar_nucleo_txt}% "
+            f"e fila de execução ({load_txt}) acima dos {total_n} núcleos por {sequencias['regra_a']} leituras consecutivas."
+            if tem_gargalo_fila
+            else f"Uso geral em {uso_txt}%, frequência em {freq_txt}% do máximo e {n80_txt}% dos núcleos acima de {limiar_nucleo_txt}% por {sequencias['regra_a']} leituras consecutivas."
+        )
+        tags.append({"nivel": "critico", "texto": texto_tag, "regra": "REGRA_A", "leituras": sequencias["regra_a"]})
+        alertas.append({"nivel": "critico", "titulo": texto_tag, "resumo": resumo, "detalhe": detalhe, "status": "Crítico / Investigar"})
+
+    if sequencias["freq_baixa_sob_carga"] >= regras["FREQ_BAIXA_CONSECUTIVAS"]:
+        texto_tag = "CPU alta com frequência reduzida"
+        resumo = "Uso alto com clock reduzido. Checar temperatura ou energia."
+        detalhe = f"Uso geral em {uso_txt}% com frequência reduzida ({freq_txt}% do máximo) por {sequencias['freq_baixa_sob_carga']} leituras consecutivas — possível aquecimento excessivo ou restrição de energia."
+        tags.append({"nivel": "critico", "texto": texto_tag, "regra": "FREQ_BAIXA_SOB_CARGA", "leituras": sequencias["freq_baixa_sob_carga"]})
+        alertas.append({"nivel": "critico", "titulo": texto_tag, "resumo": resumo, "detalhe": detalhe, "status": "Crítico / Investigar"})
+
+    nucleo_isolado_ativo = sequencias["nucleo_isolado"] >= regras["NUCLEO_ISOLADO_CONSECUTIVAS_X"]
+    if nucleo_isolado_ativo:
+        texto_tag = "Núcleo isolado em alta persistente"
+        nucleo_ref = f" ({nucleo_isolado_rotulo})" if nucleo_isolado_rotulo else ""
+        resumo = (
+            f"Núcleo {nucleo_isolado_rotulo} travado em alta. Checar processo único."
+            if nucleo_isolado_rotulo
+            else "1 núcleo travado em alta. Checar processo único."
+        )
+        detalhe = f"Apenas 1 núcleo{nucleo_ref} ficou acima de {limiar_nucleo_txt}% por {sequencias['nucleo_isolado']} leituras consecutivas — verificar travamento de processo único ou atividade incomum."
+        tags.append({
+            "nivel": "alerta",
+            "texto": texto_tag,
+            "regra": "NUCLEO_ISOLADO",
+            "leituras": sequencias["nucleo_isolado"],
+            "nucleo": nucleo_isolado_rotulo,
+        })
+        alertas.append({"nivel": "alerta", "titulo": texto_tag, "resumo": resumo, "detalhe": detalhe, "status": "Alerta"})
+
+    if sequencias["carga_elevada"] >= regras["CARGA_ELEVADA_CONSECUTIVAS"]:
+        texto_tag = "Carga elevada"
+        resumo = "Consumo elevado mantido por várias leituras. Monitorar."
+        detalhe = f"Uso geral em {uso_txt}% ou {n80_txt}% dos núcleos acima de {limiar_nucleo_txt}% por {sequencias['carga_elevada']} leituras consecutivas."
+        tags.append({"nivel": "alerta", "texto": texto_tag, "regra": "CARGA_ELEVADA", "leituras": sequencias["carga_elevada"]})
+        alertas.append({"nivel": "alerta", "titulo": texto_tag, "resumo": resumo, "detalhe": detalhe, "status": "Alerta"})
+
+    critico_ativo = next((t for t in tags if t["nivel"] == "critico"), None)
+    alerta_ativo = next((t for t in tags if t["nivel"] == "alerta"), None)
+
+    if critico_ativo:
+        alerta_crit = next(a for a in alertas if a["nivel"] == "critico")
+        nivel = "critico"
+        status = "Crítico / Investigar"
+        cpu_discretizacao = "CRÍTICO / INVESTIGAR"
+        criticidade = "CRITICO"
+        tag_principal = critico_ativo["texto"]
+        resumo_curto = alerta_crit["resumo"]
+        descricao = alerta_crit["detalhe"]
+    elif alerta_ativo:
+        alerta_at = next(a for a in alertas if a["nivel"] == "alerta")
+        nivel = "alerta"
+        status = "Alerta"
+        cpu_discretizacao = "ALERTA"
+        criticidade = "ALERTA"
+        tag_principal = alerta_ativo["texto"]
+        resumo_curto = alerta_at["resumo"]
+        descricao = alerta_at["detalhe"]
+    elif U < regras["NORMAL_USO_MAX"] and N80 < regras["NORMAL_NUCLEOS_80_MAX"]:
+        nivel = "normal"
+        status = "Normal"
+        cpu_discretizacao = "NORMAL"
+        criticidade = "NORMAL"
+        if F is not None and F >= regras["BOOST_SAUDAVEL_FREQ_REL_MIN"]:
+            tag_principal = "Boost pontual saudável"
+            resumo_curto = "Carga baixa com aumento pontual de frequência. Saudável."
+            descricao = f"Uso geral em {uso_txt}% com frequência em {freq_txt}% do máximo e apenas {n80_txt}% dos núcleos acima de {limiar_nucleo_txt}%."
+        else:
+            tag_principal = "Operação normal"
+            resumo_curto = "Processador e núcleos operando dentro da faixa normal."
+            descricao = f"Uso geral em {uso_txt}% e {n80_txt}% dos núcleos acima de {limiar_nucleo_txt}%."
+        tags.append({"nivel": "normal", "texto": tag_principal, "regra": "NORMAL", "leituras": 1})
+    else:
+        nivel = "alerta"
+        status = "Alerta"
+        cpu_discretizacao = "ALERTA"
+        criticidade = "ALERTA"
+        tag_principal = "Elevação pontual em observação"
+        resumo_curto = "Pico pontual detectado. Aguardando confirmação."
+        descricao = f"Leitura pontual com uso em {uso_txt}% e {n80_txt}% dos núcleos acima de {limiar_nucleo_txt}%. Aguardando {regras['CARGA_ELEVADA_CONSECUTIVAS']} leituras consecutivas para confirmar alerta."
+        tags.append({"nivel": "alerta", "texto": tag_principal, "regra": "TRANSITORIO", "leituras": 1})
+
+    return {
+        "nivel": nivel,
+        "status": status,
+        "cpu_discretizacao": cpu_discretizacao,
+        "criticidade": criticidade,
+        "tag_principal": tag_principal,
+        "resumo_curto": resumo_curto,
+        "descricao": descricao,
+        "tags": tags,
+        "alertas": alertas,
+        "sequencias": sequencias,
+        "nucleo_isolado_ativo": nucleo_isolado_ativo,
+        "tem_gargalo_fila": tem_gargalo_fila,
+    }
+
+
+def analisar_persistencia_processos(ranking, estado_streaks=None):
+    p_cfg = CPU_CONFIG["PROCESSOS"]
+    estado_streaks = garantir_estado_streaks(estado_streaks)
+    streaks_proc = estado_streaks["processos"]
+
+    melhor_por_nome = {}
+    for item in ranking or []:
+        nome = str(item.get("processo") or item.get("nome") or "").strip()
+        if not nome:
+            continue
+        uso = limitar_pct(item.get("uso", 0))
+        atual = melhor_por_nome.get(nome)
+        if atual is None or uso > atual["uso"]:
+            melhor_por_nome[nome] = {
+                "pid": item.get("pid"),
+                "processo": nome,
+                "uso": uso,
+                "nucleo": item.get("nucleo") or "N/D",
+            }
+
+    nomes_todos = set(streaks_proc.keys()) | set(melhor_por_nome.keys())
+    classificacao = {}
+    for nome in nomes_todos:
+        uso = melhor_por_nome[nome]["uso"] if nome in melhor_por_nome else Decimal("0.00")
+        ant = streaks_proc.get(nome, {"seq_atencao": 0, "seq_critico": 0})
+        seq_atencao = ant.get("seq_atencao", 0) + 1 if uso >= p_cfg["ATENCAO_USO_MIN_X1"] else 0
+        seq_critico = ant.get("seq_critico", 0) + 1 if uso >= p_cfg["CRITICO_USO_MIN_X2"] else 0
+
+        if seq_atencao == 0 and seq_critico == 0:
+            streaks_proc.pop(nome, None)
+        else:
+            streaks_proc[nome] = {"seq_atencao": seq_atencao, "seq_critico": seq_critico}
+
+        if seq_critico >= p_cfg["CRITICO_CONSECUTIVAS_Y2"]:
+            nivel = "critico"
+            tag = "Processo crítico persistente"
+            recomendacao = (
+                f"Consumo >= {int(p_cfg['CRITICO_USO_MIN_X2'])}% mantido por {seq_critico} leituras consecutivas"
+                " — investigar possível anomalia ou gargalo."
+            )
+            seq_efetiva = seq_critico
+        elif seq_atencao >= p_cfg["ATENCAO_CONSECUTIVAS_Y1"]:
+            nivel = "alerta"
+            tag = "Processo em uso elevado prolongado"
+            recomendacao = (
+                f"Consumo >= {int(p_cfg['ATENCAO_USO_MIN_X1'])}% mantido por {seq_atencao} leituras consecutivas"
+                " — verificar se o comportamento é esperado."
+            )
+            seq_efetiva = seq_atencao
+        else:
+            nivel = "normal"
+            tag = None
+            recomendacao = None
+            seq_efetiva = seq_atencao
+
+        classificacao[nome] = {
+            "nivel": nivel,
+            "tag": tag,
+            "recomendacao": recomendacao,
+            "sequencia_consecutiva": seq_efetiva,
+            "seq_atencao": seq_atencao,
+            "seq_critico": seq_critico,
+        }
+
+    ranking_ordenado = sorted(ranking or [], key=lambda item: limitar_pct(item.get("uso", 0)), reverse=True)
+    top_enriquecido = []
+    for item in ranking_ordenado[:LIMITE_PROCESSOS]:
+        nome = str(item.get("processo") or item.get("nome") or "").strip()
+        info = classificacao.get(nome, {
+            "nivel": "normal",
+            "tag": None,
+            "recomendacao": None,
+            "sequencia_consecutiva": 0,
+            "seq_atencao": 0,
+            "seq_critico": 0,
+        })
+        top_enriquecido.append({
+            "pid": item.get("pid"),
+            "processo": nome or f"pid_{item.get('pid')}",
+            "uso": limitar_pct(item.get("uso", 0)),
+            "nucleo": item.get("nucleo") or "N/D",
+            "nivel": info["nivel"],
+            "tag": info["tag"],
+            "recomendacao": info["recomendacao"],
+            "sequencia_consecutiva": info["sequencia_consecutiva"],
+            "seq_atencao": info["seq_atencao"],
+            "seq_critico": info["seq_critico"],
+        })
+
+    peso = {"critico": 2, "alerta": 1, "normal": 0}
+    persistentes = []
+    for nome, rep in melhor_por_nome.items():
+        info = classificacao.get(nome)
+        if info and info["tag"] is not None:
+            persistentes.append({
+                "pid": rep["pid"],
+                "processo": nome,
+                "uso": rep["uso"],
+                "nucleo": rep["nucleo"],
+                "nivel": info["nivel"],
+                "tag": info["tag"],
+                "recomendacao": info["recomendacao"],
+                "sequencia_consecutiva": info["sequencia_consecutiva"],
+                "seq_atencao": info["seq_atencao"],
+                "seq_critico": info["seq_critico"],
+            })
+
+    persistentes.sort(key=lambda item: (peso[item["nivel"]], item["uso"]), reverse=True)
+    return top_enriquecido, persistentes
+
+
 def coletar_metricas(hardware, estado_streaks=None):
-    if estado_streaks is None:
-        estado_streaks = {"zero": 0, "critico": 0}
+    hardware = hardware or {}
+    estado_streaks = garantir_estado_streaks(estado_streaks)
 
     processos = []
     p.cpu_percent(interval=None)
@@ -673,54 +1086,74 @@ def coletar_metricas(hardware, estado_streaks=None):
     time.sleep(JANELA_AMOSTRAGEM)
 
     cpu_geral = limitar_pct(p.cpu_percent(interval=None))
-    if cpu_geral <= Decimal("0.00"):
-        estado_streaks["zero"] = estado_streaks.get("zero", 0) + 1
-    else:
-        estado_streaks["zero"] = 0
-
-    if cpu_geral > Decimal("80.00"):
-        estado_streaks["critico"] = estado_streaks.get("critico", 0) + 1
-    else:
-        estado_streaks["critico"] = 0
-
-    cpu_discretizacao = classificar_uso_cpu(
-        cpu_geral, estado_streaks["zero"], estado_streaks["critico"]
-    )
-
+    leituras_percpu = p.cpu_percent(interval=None, percpu=True) or []
+    total_nucleos = len(leituras_percpu) or int(hardware.get("logicos") or NUM_CPUS_LOGICOS or 1)
+    rotulos_nucleos = gerar_rotulos_nucleos(len(leituras_percpu))
     uso_nucleos = {
-        f"C{i:02d}": limitar_pct(v)
-        for i, v in enumerate(p.cpu_percent(interval=None, percpu=True))
+        rotulo: limitar_pct(v)
+        for rotulo, v in zip(rotulos_nucleos, leituras_percpu)
     }
-    nucleos_alta = sum(1 for v in uso_nucleos.values() if v >= LIMIAR_NUCLEO_ALTO)
-    total_nucleos = len(uso_nucleos) or hardware["logicos"]
-    nucleos_alta_crit, nucleos_alta_pct = classificar_nucleos_alta(nucleos_alta, total_nucleos)
+
+    indices_nucleos_acima_80 = [
+        idx for idx, val in enumerate(uso_nucleos.values()) if val >= LIMIAR_NUCLEO_ALTO
+    ]
+    nucleos_alta = len(indices_nucleos_acima_80)
+    nucleo_isolado_rotulo = (
+        rotulos_nucleos[indices_nucleos_acima_80[0]]
+        if len(indices_nucleos_acima_80) == 1 and indices_nucleos_acima_80[0] < len(rotulos_nucleos)
+        else None
+    )
     pico_nucleo = max(uso_nucleos.items(), key=lambda x: x[1]) if uso_nucleos else ("N/D", Decimal("0.00"))
 
-    freq_ghz, freq_pct = None, None
+    freq_ghz, freq_pct, freq_relativa_pct = None, None, None
     try:
         f = p.cpu_freq()
         if f and f.current and f.current > 0:
             freq_ghz = arredondar(Decimal(str(f.current)) / Decimal("1000"))
-            max_ref = hardware["max_ghz"] or (arredondar(Decimal(str(f.max)) / Decimal("1000")) if f.max else None)
+            max_ref = hardware.get("max_ghz") or (
+                arredondar(Decimal(str(f.max)) / Decimal("1000")) if f.max else None
+            )
             if max_ref and max_ref > 0:
-                freq_pct = limitar_pct((freq_ghz / max_ref) * Decimal("100"))
+                rel = (freq_ghz / max_ref) * Decimal("100")
+                freq_pct = limitar_pct(rel)
+                freq_relativa_pct = limitar_intervalo(rel, 0.0, 120.0)
     except (p.Error, AttributeError):
         pass
+
+    load_1m = obter_load_1m()
+    avaliacao = avaliar_estado_cpu(
+        cpu_geral,
+        freq_relativa_pct,
+        nucleos_alta,
+        total_nucleos,
+        estado_streaks=estado_streaks,
+        load_1m=load_1m,
+        nucleo_isolado_rotulo=nucleo_isolado_rotulo,
+    )
+    cpu_discretizacao = avaliacao["cpu_discretizacao"]
+    nucleos_alta_crit, nucleos_alta_pct = classificar_nucleos_alta(
+        nucleos_alta,
+        total_nucleos,
+        nucleo_isolado_ativo=avaliacao["nucleo_isolado_ativo"],
+    )
 
     ranking = []
     for proc, nome in processos:
         try:
-            uso = limitar_pct(proc.cpu_percent(interval=None) / NUM_CPUS_LOGICOS)
-            ranking.append({"pid": proc.pid, "processo": nome, "uso": uso, "nucleo": obter_nucleo(proc)})
+            uso = limitar_pct(proc.cpu_percent(interval=None) / max(1, total_nucleos))
+            ranking.append({
+                "pid": proc.pid,
+                "processo": nome,
+                "uso": uso,
+                "nucleo": obter_nucleo(proc, total_nucleos),
+            })
         except (p.NoSuchProcess, p.AccessDenied):
             continue
 
     ranking.sort(key=lambda item: item["uso"], reverse=True)
-    top = ranking[:LIMITE_PROCESSOS]
-
-    condicao_msg, condicao_sub, condicao_crit = avaliar_condicao(
-        cpu_geral, freq_ghz, hardware["max_ghz"], hardware.get("base_ghz"), status_cpu=cpu_discretizacao
-    )
+    top, processos_persistentes = analisar_persistencia_processos(ranking, estado_streaks)
+    processo_lider = top[0] if top else None
+    pico_cpu_ativo = cpu_geral > CPU_CONFIG["LIMIAR_PICO_CPU_PCT"]
 
     return {
         "cpu_geral": cpu_geral,
@@ -728,20 +1161,299 @@ def coletar_metricas(hardware, estado_streaks=None):
         "capturas_zero_consecutivas": estado_streaks["zero"],
         "capturas_criticas_consecutivas": estado_streaks["critico"],
         "uso_nucleos": uso_nucleos,
+        "total_nucleos": total_nucleos,
+        "indices_nucleos_acima_80": indices_nucleos_acima_80,
+        "nucleo_isolado_rotulo": nucleo_isolado_rotulo,
         "nucleos_alta": nucleos_alta,
         "nucleos_alta_pct": nucleos_alta_pct,
         "nucleos_alta_criticidade": nucleos_alta_crit,
         "pico_nucleo": pico_nucleo,
         "freq_ghz": freq_ghz,
         "freq_base_ghz": hardware.get("base_ghz"),
-        "freq_max_ghz": hardware["max_ghz"],
+        "freq_max_ghz": hardware.get("max_ghz"),
         "freq_pct": freq_pct,
-        "condicao": condicao_msg,
-        "condicao_subtitulo": condicao_sub,
-        "condicao_criticidade": condicao_crit,
+        "freq_relativa_pct": freq_relativa_pct,
+        "load_1m": load_1m,
+        "pico_cpu_ativo": pico_cpu_ativo,
+        "processo_lider": processo_lider,
+        "condicao": avaliacao["tag_principal"],
+        "condicao_subtitulo": avaliacao["resumo_curto"],
+        "condicao_criticidade": avaliacao["criticidade"],
+        "discretizacao_nivel": avaliacao["nivel"],
+        "discretizacao_status": avaliacao["status"],
+        "discretizacao_tags": avaliacao["tags"],
+        "discretizacao_alertas": avaliacao["alertas"],
+        "discretizacao_sequencias": avaliacao["sequencias"],
         "total_processos": len(p.pids()),
         "processos": top,
+        "processos_persistentes": processos_persistentes,
     }
+
+
+_TRADUCAO_ACENTOS = str.maketrans(
+    "áàâãäéèêëíìîïóòôõöúùûüç",
+    "aaaaaeeeeiiiiooooouuuuc",
+)
+
+
+def normalizar_nome_componente(nome):
+    return " ".join(str(nome or "").strip().lower().translate(_TRADUCAO_ACENTOS).split())
+
+
+def chave_canonica_componente(nome):
+    norm = normalizar_nome_componente(nome)
+    if norm.startswith("nucleo c"):
+        sufixo = norm[len("nucleo c"):]
+        if sufixo.isdigit():
+            return f"nucleo:{int(sufixo)}"
+    return norm
+
+
+def montar_especificacao_cpu_detalhada(hardware=None, total_nucleos=None):
+    regras_cpu = CPU_CONFIG["CPU"]
+    regras_proc = CPU_CONFIG["PROCESSOS"]
+    hw = hardware or {}
+
+    try:
+        n_cores = max(1, int(total_nucleos or hw.get("logicos") or NUM_CPUS_LOGICOS or 1))
+    except (TypeError, ValueError):
+        n_cores = max(1, NUM_CPUS_LOGICOS)
+
+    max_ghz = None
+    if hw.get("max_ghz") is not None:
+        try:
+            tmp_max = Decimal(str(hw["max_ghz"]))
+            if tmp_max.is_finite() and tmp_max > Decimal("0.00"):
+                max_ghz = arredondar(tmp_max)
+        except (ValueError, TypeError, ArithmeticError):
+            max_ghz = None
+
+    if max_ghz is not None and max_ghz >= Decimal("0.50"):
+        f_baixa_max = arredondar((max_ghz * regras_cpu["FREQ_BAIXA_REL_MAX"]) / Decimal("100"))
+        f_alta_min = arredondar((max_ghz * regras_cpu["REGRA_A_FREQ_REL_MIN"]) / Decimal("100"))
+        teto_freq = max(Decimal("20.00"), arredondar(max_ghz * Decimal("2")))
+        faixas_freq = [
+            (Decimal("0.00"), arredondar(f_baixa_max - CENTESIMO), "BAIXO"),
+            (f_baixa_max, arredondar(f_alta_min - CENTESIMO), "MEDIO"),
+            (f_alta_min, teto_freq, "ALTO"),
+        ]
+    else:
+        faixas_freq = [
+            (Decimal("0.00"), Decimal("1.99"), "BAIXO"),
+            (Decimal("2.00"), Decimal("3.50"), "MEDIO"),
+            (Decimal("3.51"), Decimal("20.00"), "ALTO"),
+        ]
+
+    faixas_uso_freq = [
+        (Decimal("0.00"), arredondar(regras_cpu["FREQ_BAIXA_REL_MAX"] - CENTESIMO), "BAIXO"),
+        (regras_cpu["FREQ_BAIXA_REL_MAX"], arredondar(regras_cpu["REGRA_A_FREQ_REL_MIN"] - CENTESIMO), "MEDIO"),
+        (regras_cpu["REGRA_A_FREQ_REL_MIN"], Decimal("100.00"), "ALTO"),
+    ]
+
+    faixas_pct_nucleos_alta = [
+        (Decimal("0.00"), arredondar(regras_cpu["CARGA_ELEVADA_NUCLEOS_80_MIN"] - CENTESIMO), "BAIXO"),
+        (regras_cpu["CARGA_ELEVADA_NUCLEOS_80_MIN"], arredondar(regras_cpu["REGRA_A_NUCLEOS_80_MIN"] - CENTESIMO), "ALTO"),
+        (regras_cpu["REGRA_A_NUCLEOS_80_MIN"], Decimal("100.00"), "CRITICO"),
+    ]
+
+    lim_alerta = (n_cores * int(regras_cpu["CARGA_ELEVADA_NUCLEOS_80_MIN"]) + 99) // 100
+    lim_crit = (n_cores * int(regras_cpu["REGRA_A_NUCLEOS_80_MIN"]) + 99) // 100
+    teto_nucleos = arredondar(max(256, n_cores))
+    if lim_alerta < lim_crit:
+        faixas_nucleos_alta = [
+            (Decimal("0.00"), arredondar(Decimal(lim_alerta) - CENTESIMO), "BAIXO"),
+            (arredondar(lim_alerta), arredondar(Decimal(lim_crit) - CENTESIMO), "ALTO"),
+            (arredondar(lim_crit), teto_nucleos, "CRITICO"),
+        ]
+    else:
+        faixas_nucleos_alta = [
+            (Decimal("0.00"), arredondar(Decimal(lim_crit) - CENTESIMO), "BAIXO"),
+            (arredondar(lim_crit), teto_nucleos, "CRITICO"),
+        ]
+
+    teto_load = arredondar(max(99999, n_cores * 10))
+    faixas_load = [
+        (Decimal("0.00"), arredondar(n_cores), "BAIXO"),
+        (arredondar(Decimal(n_cores) + CENTESIMO), teto_load, "CRITICO"),
+    ]
+
+    faixas_nucleo_individual = [
+        (Decimal("0.00"), arredondar(regras_cpu["NORMAL_USO_MAX"] - CENTESIMO), "BAIXO"),
+        (regras_cpu["NORMAL_USO_MAX"], arredondar(CPU_CONFIG["LIMIAR_NUCLEO_ALTO_PCT"] - CENTESIMO), "MEDIO"),
+        (CPU_CONFIG["LIMIAR_NUCLEO_ALTO_PCT"], arredondar(regras_cpu["REGRA_A_USO_MIN"] - CENTESIMO), "ALTO"),
+        (regras_cpu["REGRA_A_USO_MIN"], Decimal("100.00"), "CRITICO"),
+    ]
+
+    faixas_processo = [
+        (Decimal("0.00"), arredondar(regras_proc["ATENCAO_USO_MIN_X1"] - CENTESIMO), "BAIXO"),
+        (regras_proc["ATENCAO_USO_MIN_X1"], arredondar(regras_proc["CRITICO_USO_MIN_X2"] - CENTESIMO), "ALTO"),
+        (regras_proc["CRITICO_USO_MIN_X2"], Decimal("100.00"), "CRITICO"),
+    ]
+
+    especificacao = [
+        ("Frequência CPU", "GHz", faixas_freq),
+        ("Uso de Frequência", "%", faixas_uso_freq),
+        ("Núcleos em Alta", "un", faixas_nucleos_alta),
+        ("Percentual Núcleos em Alta", "%", faixas_pct_nucleos_alta),
+        ("Processos Ativos", "un", [(Decimal("0.00"), Decimal("99999.00"), "BAIXO")]),
+        (
+            "Processos Persistentes",
+            "un",
+            [(Decimal("0.00"), Decimal("0.99"), "BAIXO"), (Decimal("1.00"), Decimal("99999.00"), "ALTO")],
+        ),
+        ("Load 1m", "un", faixas_load),
+    ]
+
+    for rotulo in gerar_rotulos_nucleos(n_cores):
+        especificacao.append((f"Núcleo {rotulo}", "%", faixas_nucleo_individual))
+
+    for idx in range(1, LIMITE_PROCESSOS + 1):
+        especificacao.append((f"Top Processo {idx:02d}", "%", faixas_processo))
+
+    return especificacao
+
+
+def garantir_componentes_cpu_detalhada(hardware=None, total_nucleos=None, conexao=None):
+    conexao_interna = conexao is None
+    conn = conexao if conexao is not None else mysql.connect(**DB_CONFIG)
+    cursor = None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT servidor.id AS id_servidor
+            FROM servidor
+            JOIN equipamento ON equipamento.id = servidor.id_equipamento
+            WHERE equipamento.numero_serie = %s
+            LIMIT 1
+            """,
+            (NUMERO_SERIE,),
+        )
+        srv = cursor.fetchone()
+        if not srv:
+            return None
+        id_servidor = int(srv["id_servidor"])
+
+        cursor.execute("SELECT id FROM tipo_componente WHERE nome = 'CPU_DETALHADA' LIMIT 1")
+        tipo_row = cursor.fetchone()
+        if tipo_row:
+            id_tipo = int(tipo_row["id"])
+        else:
+            cursor.execute("INSERT INTO tipo_componente (nome) VALUES ('CPU_DETALHADA')")
+            id_tipo = int(cursor.lastrowid)
+
+        cursor.execute("SELECT id, nivel FROM alerta ORDER BY id")
+        alertas_por_nivel = {}
+        for row in cursor.fetchall():
+            nivel = str(row["nivel"] or "").strip().upper()
+            if nivel and nivel not in alertas_por_nivel:
+                alertas_por_nivel[nivel] = int(row["id"])
+        for nivel in ("BAIXO", "MEDIO", "ALTO", "CRITICO"):
+            if nivel not in alertas_por_nivel:
+                cursor.execute("INSERT INTO alerta (nivel, status) VALUES (%s, 'ABERTO')", (nivel,))
+                alertas_por_nivel[nivel] = int(cursor.lastrowid)
+
+        cursor.execute(
+            """
+            SELECT id, nome, status
+            FROM componente
+            WHERE id_servidor = %s AND id_tipo = %s
+            ORDER BY id
+            """,
+            (id_servidor, id_tipo),
+        )
+        existentes = {}
+        for row in cursor.fetchall():
+            chave = chave_canonica_componente(row["nome"])
+            if chave not in existentes:
+                existentes[chave] = {
+                    "id": int(row["id"]),
+                    "nome": row["nome"],
+                    "status": str(row["status"] or "").strip().upper(),
+                }
+
+        especificacao = montar_especificacao_cpu_detalhada(hardware, total_nucleos)
+        componentes_criados = 0
+        limites_atualizados = 0
+
+        for nome, unidade, faixas in especificacao:
+            chave = chave_canonica_componente(nome)
+            comp = existentes.get(chave)
+            if comp is None:
+                cursor.execute(
+                    """
+                    INSERT INTO componente (nome, unidade_medida, status, id_servidor, id_tipo)
+                    VALUES (%s, %s, 'ATIVO', %s, %s)
+                    """,
+                    (nome, unidade, id_servidor, id_tipo),
+                )
+                id_comp = int(cursor.lastrowid)
+                existentes[chave] = {"id": id_comp, "nome": nome, "status": "ATIVO"}
+                componentes_criados += 1
+            else:
+                if comp["status"] != "ATIVO":
+                    continue
+                id_comp = comp["id"]
+
+            cursor.execute(
+                """
+                SELECT valor_minimo, valor_maximo, criticidade
+                FROM parametro_limite
+                WHERE id_componente = %s AND ativo = 1
+                ORDER BY valor_minimo, id
+                """,
+                (id_comp,),
+            )
+            atuais = [
+                (
+                    arredondar(r["valor_minimo"]),
+                    arredondar(r["valor_maximo"]),
+                    str(r["criticidade"] or "").strip().upper(),
+                )
+                for r in cursor.fetchall()
+            ]
+            esperadas = [
+                (arredondar(vmin), arredondar(vmax), str(crit).strip().upper())
+                for vmin, vmax, crit in faixas
+            ]
+
+            if atuais != esperadas:
+                if atuais:
+                    cursor.execute(
+                        "UPDATE parametro_limite SET ativo = 0 WHERE id_componente = %s AND ativo = 1",
+                        (id_comp,),
+                    )
+                cursor.executemany(
+                    """
+                    INSERT INTO parametro_limite (valor_minimo, valor_maximo, criticidade, id_componente, alertaId, ativo)
+                    VALUES (%s, %s, %s, %s, %s, 1)
+                    """,
+                    [
+                        (vmin, vmax, crit, id_comp, alertas_por_nivel[crit])
+                        for vmin, vmax, crit in esperadas
+                    ],
+                )
+                limites_atualizados += 1
+
+        conn.commit()
+        try:
+            n_cores = max(1, int(total_nucleos or (hardware or {}).get("logicos") or NUM_CPUS_LOGICOS or 1))
+        except (TypeError, ValueError):
+            n_cores = max(1, NUM_CPUS_LOGICOS)
+
+        return {
+            "componentes_criados": componentes_criados,
+            "limites_atualizados": limites_atualizados,
+            "total_nucleos": n_cores,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conexao_interna:
+            conn.close()
 
 
 def buscar_capturas_com_parametros_ativos(cursor, dados, hardware=None):
@@ -784,39 +1496,53 @@ def buscar_capturas_com_parametros_ativos(cursor, dados, hardware=None):
     if not componentes:
         raise RuntimeError(f"Sem componente CPU ou limite ativo para {NUMERO_SERIE}.")
 
+    cpu_geral = dados.get("cpu_geral", Decimal("0.00"))
+    nucleos_alta = dados.get("nucleos_alta", 0)
+    nucleos_alta_pct = dados.get("nucleos_alta_pct", Decimal("0.00"))
+    total_processos = dados.get("total_processos", 0)
+    total_nucleos = dados.get("total_nucleos") or (hardware.get("logicos") if hardware else None) or NUM_CPUS_LOGICOS
+
     mapa = {
-        "processador": dados["cpu_geral"],
-        "núcleos em alta": arredondar(dados["nucleos_alta"]),
-        "nucleos em alta": arredondar(dados["nucleos_alta"]),
-        "percentual núcleos em alta": dados["nucleos_alta_pct"],
-        "percentual nucleos em alta": dados["nucleos_alta_pct"],
-        "processos ativos": arredondar(dados["total_processos"]),
+        "processador": cpu_geral,
+        "núcleos em alta": arredondar(nucleos_alta),
+        "nucleos em alta": arredondar(nucleos_alta),
+        "percentual núcleos em alta": nucleos_alta_pct,
+        "percentual nucleos em alta": nucleos_alta_pct,
+        "processos ativos": arredondar(total_processos),
+        "processos persistentes": arredondar(len(dados.get("processos_persistentes") or [])),
     }
-    if dados["freq_ghz"] is not None:
+    if dados.get("freq_ghz") is not None:
         mapa["frequência cpu"] = mapa["frequencia cpu"] = dados["freq_ghz"]
-    if dados["freq_pct"] is not None:
+    if dados.get("freq_pct") is not None:
         mapa["uso de frequência"] = mapa["uso de frequencia"] = dados["freq_pct"]
-    for nucleo, val in dados["uso_nucleos"].items():
-        mapa[f"núcleo {nucleo.lower()}"] = mapa[f"nucleo {nucleo.lower()}"] = val
+    if dados.get("load_1m") is not None:
+        mapa["load 1m"] = mapa["fila de execução"] = mapa["fila de execucao"] = dados["load_1m"]
+    for nucleo, val in (dados.get("uso_nucleos") or {}).items():
+        nuc_lower = nucleo.lower()
+        mapa[f"núcleo {nuc_lower}"] = mapa[f"nucleo {nuc_lower}"] = val
+        if len(nuc_lower) == 4 and nuc_lower.startswith("c0"):
+            alias_2d = f"c{nuc_lower[2:]}"
+            mapa.setdefault(f"núcleo {alias_2d}", val)
+            mapa.setdefault(f"nucleo {alias_2d}", val)
 
     top_procs = dados.get("processos", [])
     mapa_meta = {}
     if hardware:
         mapa_meta["processador"] = (
-            hardware["modelo"][:80],
-            f"{hardware['fisicos']}F/{hardware['logicos']}L",
-            hardware["max_ghz"],
+            (hardware.get("modelo") or "Processador não identificado")[:80],
+            f"{hardware.get('fisicos') or NUM_CPUS_FISICOS}F/{hardware.get('logicos') or total_nucleos}L",
+            hardware.get("max_ghz"),
         )
         mapa_meta["frequência cpu"] = mapa_meta["frequencia cpu"] = (
             None,
             None,
-            hardware["max_ghz"],
+            hardware.get("max_ghz"),
         )
-        mapa_meta["núcleos em alta"] = mapa_meta["nucleos em alta"] = (
-            None,
-            None,
-            arredondar(hardware["logicos"]),
-        )
+    mapa_meta["núcleos em alta"] = mapa_meta["nucleos em alta"] = (
+        None,
+        None,
+        arredondar(total_nucleos),
+    )
 
     for idx in range(1, LIMITE_PROCESSOS + 1):
         chave = f"top processo {idx:02d}"
@@ -835,7 +1561,7 @@ def buscar_capturas_com_parametros_ativos(cursor, dados, hardware=None):
         if nome_norm in mapa:
             valor = mapa[nome_norm]
         elif len(componentes) == 1 and comp["tipo"] == "CPU":
-            valor = dados["cpu_geral"]
+            valor = cpu_geral
         else:
             continue
 
@@ -1022,7 +1748,8 @@ def main():
     print(f"Coletor de CPU iniciado para {NUMERO_SERIE} ({hardware['modelo']}). Ctrl+C para encerrar.")
 
     historico_capturas, janela = [], []
-    estado_streaks = {"zero": 0, "critico": 0}
+    estado_streaks = criar_estado_streaks()
+    nucleos_sincronizados = None
     trava, parar, fila = threading.Lock(), threading.Event(), Queue()
     trabalhador = threading.Thread(target=processar_relatorios, args=(fila, hardware))
     agendador = threading.Thread(target=agendar_relatorios, args=(parar, trava, janela, fila))
@@ -1033,6 +1760,17 @@ def main():
         try:
             inicio = time.monotonic()
             dados = coletar_metricas(hardware, estado_streaks)
+            total_nucleos_ativos = dados.get("total_nucleos") or hardware["logicos"]
+            if nucleos_sincronizados != total_nucleos_ativos:
+                resumo_sync = garantir_componentes_cpu_detalhada(hardware, total_nucleos_ativos)
+                if resumo_sync is not None:
+                    nucleos_sincronizados = total_nucleos_ativos
+                    if resumo_sync["componentes_criados"] or resumo_sync["limites_atualizados"]:
+                        print(
+                            f"Sincronização CPU_DETALHADA ({total_nucleos_ativos} núcleos): "
+                            f"+{resumo_sync['componentes_criados']} componente(s), "
+                            f"{resumo_sync['limites_atualizados']} faixa(s) alinhada(s)."
+                        )
             capturas, momento = salvar_capturas(dados, hardware)
             criticidade_bd = next(
                 (c[4] for c in capturas if c[3].strip().lower() == "processador"),
@@ -1040,13 +1778,34 @@ def main():
             )
             cpu_status = dados["cpu_discretizacao"]
             pico_n, pico_v = dados["pico_nucleo"]
+            tags_txt = ", ".join(t["texto"] for t in dados.get("discretizacao_tags", [])) or cpu_status
+            load_txt = f" | Load 1m: {dados['load_1m']}" if dados.get("load_1m") is not None else ""
+            lider = dados.get("processo_lider")
+            pico_txt = (
+                f" | Pico >80% líder: {lider['processo']} ({lider['uso']}% - {lider['nucleo']})"
+                if dados.get("pico_cpu_ativo") and lider
+                else ""
+            )
 
             print(f"\n[{momento.strftime('%Y-%m-%d %H:%M:%S')}] Captura salva ({len(capturas)} métricas no banco):")
-            print(f"  CPU: {dados['cpu_geral']}% [{cpu_status} | BD: {criticidade_bd}] | Núcleos >=80%: {dados['nucleos_alta']}/{hardware['logicos']} ({dados['nucleos_alta_pct']}% - {dados['nucleos_alta_criticidade']}) | Pico: {pico_n} ({pico_v}%)")
-            print(f"  Frequência: {dados['freq_ghz']} GHz ({dados['freq_pct']}%) | Condição [{dados['condicao_criticidade']}]: {dados['condicao']} ({dados['condicao_subtitulo']})")
-            print(f"  Processos: {len(dados['processos'])} / {dados['total_processos']}")
+            print(
+                f"  CPU: {dados['cpu_geral']}% [{cpu_status} | BD: {criticidade_bd}]"
+                f" | Núcleos >=80%: {dados['nucleos_alta']}/{total_nucleos_ativos}"
+                f" ({dados['nucleos_alta_pct']}% - {dados['nucleos_alta_criticidade']})"
+                f" | Pico: {pico_n} ({pico_v}%){load_txt}{pico_txt}"
+            )
+            print(
+                f"  Frequência: {dados['freq_ghz']} GHz ({dados['freq_pct']}%)"
+                f" | Condição [{dados['condicao_criticidade']}]: {dados['condicao']} ({dados['condicao_subtitulo']})"
+            )
+            print(f"  Discretização: {tags_txt}")
+            print(
+                f"  Processos: {len(dados['processos'])} / {dados['total_processos']}"
+                f" | Persistentes: {len(dados.get('processos_persistentes', []))}"
+            )
             for idx, pr in enumerate(dados["processos"], start=1):
-                print(f"    {idx:02d} | {pr['processo']} | {pr['uso']}% | {pr['nucleo']}")
+                tag_proc = f" [{pr['tag']}]" if pr.get("tag") else ""
+                print(f"    {idx:02d} | {pr['processo']} | {pr['uso']}% | {pr['nucleo']}{tag_proc}")
 
             registro = {
                 "horario": momento.strftime("%d/%m/%Y %H:%M:%S"),
@@ -1056,15 +1815,29 @@ def main():
                 "cpu_discretizacao": cpu_status,
                 "capturas_zero_consecutivas": dados["capturas_zero_consecutivas"],
                 "capturas_criticas_consecutivas": dados["capturas_criticas_consecutivas"],
+                "total_nucleos": total_nucleos_ativos,
                 "nucleos_alta": dados["nucleos_alta"],
                 "nucleos_alta_pct": float(dados["nucleos_alta_pct"]),
                 "nucleos_alta_criticidade": dados["nucleos_alta_criticidade"],
                 "freq_ghz": float(dados["freq_ghz"]) if dados["freq_ghz"] is not None else None,
+                "freq_relativa_pct": float(dados["freq_relativa_pct"]) if dados.get("freq_relativa_pct") is not None else None,
+                "load_1m": float(dados["load_1m"]) if dados.get("load_1m") is not None else None,
+                "pico_cpu_ativo": dados.get("pico_cpu_ativo", False),
                 "total_processos": dados["total_processos"],
                 "condicao": dados["condicao"],
                 "condicao_subtitulo": dados["condicao_subtitulo"],
                 "condicao_criticidade": dados["condicao_criticidade"],
-                "processos": [{**pr, "uso": float(pr["uso"])} for pr in dados["processos"]],
+                "discretizacao_nivel": dados.get("discretizacao_nivel"),
+                "discretizacao_status": dados.get("discretizacao_status"),
+                "discretizacao_tags": dados.get("discretizacao_tags", []),
+                "processos": [
+                    {**pr, "uso": float(pr["uso"])}
+                    for pr in dados["processos"]
+                ],
+                "processos_persistentes": [
+                    {**pr, "uso": float(pr["uso"])}
+                    for pr in dados.get("processos_persistentes", [])
+                ],
             }
             historico_capturas.append(registro)
             with trava:
