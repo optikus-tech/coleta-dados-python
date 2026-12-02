@@ -587,6 +587,15 @@ def obter_info_hardware():
         except (subprocess.SubprocessError, ValueError, OSError):
             pass
 
+    if not modelo and platform.system() == "Linux":
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8") as arquivo:
+                for linha in arquivo:
+                    if linha.startswith("model name"):
+                        modelo = linha.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            pass  
     if not modelo:
         modelo = platform.processor() or "Processador não identificado"
     if max_mhz is None:
