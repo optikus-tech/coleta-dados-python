@@ -1,3 +1,5 @@
 psutil
 mysql-connector-python
 python-dotenv
+reportlab
+slack-sdk

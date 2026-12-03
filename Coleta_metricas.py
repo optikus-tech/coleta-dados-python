@@ -23,20 +23,15 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
-# CONFIGURAÇÃO DO BANCO — preencha com os dados do seu ambiente.
-# Use o IP/nome do servidor MySQL; 127.0.0.1 só funciona se o MySQL
-# estiver instalado nesta mesma máquina.
 DB_CONFIG = {
-    "host": "127.0.0.1",
-    "port": 3306,
-    "user": "root",
-    "password": "",
-    "database": "optikus",
+    "host": os.environ["DB_HOST"],
+    "port": int(os.environ.get("DB_PORT", "3306")),
+    "user": os.environ["DB_USER"],
+    "password": os.environ["DB_PASSWORD"],
+    "database": os.environ["DB_NAME"],
 }
 
-# Deve corresponder exatamente ao equipamento.numero_serie no banco.
-# Configure um número de série diferente em cada servidor.
-NUMERO_SERIE = "LEGADO-SRV-1"
+NUMERO_SERIE = os.environ["NUMERO_SERIE"]
 
 INTERVALO_RELATORIO = 120
 SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
@@ -455,17 +450,15 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
-# CONFIGURAÇÃO DO BANCO — preencha com os dados do seu ambiente.
 DB_CONFIG = {
-    "host": os.environ.get("DB_HOST", "127.0.0.1"),
+    "host": os.environ["DB_HOST"],
     "port": int(os.environ.get("DB_PORT", "3306")),
-    "user": os.environ.get("DB_USER", "root"),
-    "password": os.environ.get("DB_PASSWORD", ""),
-    "database": os.environ.get("DB_DATABASE", "optikus"),
+    "user": os.environ["DB_USER"],
+    "password": os.environ["DB_PASSWORD"],
+    "database": os.environ["DB_NAME"],
 }
 
-# Deve corresponder exatamente ao equipamento.numero_serie no banco.
-NUMERO_SERIE = os.environ.get("NUMERO_SERIE", "LEGADO-SRV-1")
+NUMERO_SERIE = os.environ["NUMERO_SERIE"]
 
 INTERVALO_SEGUNDOS = 10
 JANELA_AMOSTRAGEM = 1.0
@@ -1877,7 +1870,7 @@ if __name__ == "__main__":
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parent / ".env")
+load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 from datetime import datetime, timedelta
 from statistics import mean
 from collections import Counter, defaultdict

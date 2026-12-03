@@ -56,10 +56,15 @@ Crie um arquivo .env na mesma pasta do script para configurar a conexão com o b
 
 ```
 DB_HOST=localhost
+DB_PORT=3306
 DB_USER=root
 DB_PASSWORD=sua_senha
 DB_NAME=grupo_07
+NUMERO_SERIE=LEGADO-SRV-1
 ```
+
+`DB_PORT` é opcional e assume `3306` quando não informado. As demais variáveis
+devem corresponder ao banco e ao número de série cadastrados no ambiente.
 
 ---
 
