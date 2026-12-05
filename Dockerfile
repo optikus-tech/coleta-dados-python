@@ -10,4 +10,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY Coleta_metricas.py .
 
+EXPOSE 5051
 CMD ["python", "-u", "Coleta_metricas.py"]

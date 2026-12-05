@@ -1874,7 +1874,11 @@ load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 from datetime import datetime, timedelta
 from statistics import mean
 from collections import Counter, defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
 import math
+import re
 
 
 def instalar_relatorios(contexto, geral):
@@ -1992,6 +1996,502 @@ def instalar_relatorios(contexto, geral):
     contexto['gerar_relatorio']=gerar
     contexto['enviar_relatorio_slack'] = lambda arquivo, nome: enviar_por_tipo('geral' if geral else 'cpu', arquivo, nome)
 
+
+RELATORIO_ESTRESSE_HOST = os.environ.get("RELATORIO_ESTRESSE_HOST", "0.0.0.0").strip() or "0.0.0.0"
+RELATORIO_ESTRESSE_PORT = int(os.environ.get("RELATORIO_ESTRESSE_PORT", "5051"))
+CANAL_PADRAO_ESTRESSE = "relatorio-estresse"
+LIMITE_PAYLOAD_ESTRESSE_BYTES = 2 * 1024 * 1024
+
+
+def _fmt_num_pt(valor, casas=1):
+    if valor is None or valor == "":
+        return "N/D"
+    try:
+        numero = float(valor)
+    except (TypeError, ValueError):
+        return str(valor)
+    if not math.isfinite(numero):
+        return "N/D"
+    texto = f"{numero:,.{casas}f}"
+    return texto.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _fmt_pct_pt(valor, casas=1):
+    formatado = _fmt_num_pt(valor, casas)
+    return "N/D" if formatado == "N/D" else f"{formatado}%"
+
+
+def resolver_canal_relatorio_estresse(cliente):
+    from slack_sdk.errors import SlackApiError
+
+    valor = (
+        os.environ.get("SLACK_CHANNEL_RELATORIO_ESTRESSE", "").strip()
+        or os.environ.get("SLACK_CHANNEL_ESTRESSE", "").strip()
+    )
+    if re.fullmatch(r"[CGD][A-Z0-9]+", valor):
+        return valor
+
+    nome_alvo = (
+        valor
+        or os.environ.get("SLACK_CHANNEL_RELATORIO_ESTRESSE_NOME", CANAL_PADRAO_ESTRESSE)
+    ).strip().lstrip("#").lower()
+
+    if not nome_alvo:
+        nome_alvo = CANAL_PADRAO_ESTRESSE
+
+    cursor = None
+    try:
+        while True:
+            resposta = cliente.conversations_list(
+                types="public_channel,private_channel",
+                exclude_archived=True,
+                limit=200,
+                cursor=cursor,
+            )
+            for canal in resposta.get("channels") or []:
+                if str(canal.get("name") or "").strip().lower() == nome_alvo:
+                    return canal["id"]
+            cursor = (resposta.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                break
+    except SlackApiError as erro:
+        raise RuntimeError(
+            f"Não foi possível consultar os canais do Slack para localizar #{nome_alvo}: {erro}. "
+            "Configure SLACK_CHANNEL_RELATORIO_ESTRESSE com o ID do canal #relatorio-estresse no .env "
+            "ou garanta que o bot tenha as permissões channels:read/groups:read e esteja no canal."
+        ) from erro
+
+    raise RuntimeError(
+        f"Canal #{nome_alvo} não encontrado no workspace do Slack. "
+        "Configure SLACK_CHANNEL_RELATORIO_ESTRESSE com o ID do canal #relatorio-estresse no .env "
+        "ou adicione o bot ao canal #relatorio-estresse."
+    )
+
+
+def gerar_relatorio_estresse_pdf(dados):
+    if not isinstance(dados, dict):
+        raise ValueError("Payload inválido: esperado um objeto JSON.")
+
+    servidor = dados.get("servidor")
+    if not isinstance(servidor, dict) or not str(servidor.get("hostname") or "").strip():
+        raise ValueError("Informe os dados do servidor (hostname) para gerar o relatório.")
+
+    modo = str(dados.get("modo") or "NVR").strip().upper()
+    if modo not in ("NVR", "IA"):
+        raise ValueError("Modo de simulação inválido; esperado 'NVR' ou 'IA'.")
+
+    metricas = dados.get("metricas")
+    if not isinstance(metricas, list) or not metricas:
+        raise ValueError("Nenhuma métrica projetada foi enviada para o relatório.")
+
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from xml.sax.saxutils import escape
+
+    hostname = str(servidor.get("hostname")).strip()
+    hostname_seguro = re.sub(r"[^\w.-]", "_", hostname)
+    nome_arquivo = f"relatorio_estresse_{hostname_seguro}_{datetime.now():%Y%m%d_%H%M%S}.pdf"
+    arquivo = io.BytesIO()
+
+    doc = SimpleDocTemplate(
+        arquivo,
+        pagesize=A4,
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+        title=f"Relatório do Simulador de Estresse - {hostname}",
+        author="Optikus",
+    )
+
+    estilos = getSampleStyleSheet()
+    navy = colors.HexColor("#173d60")
+    claro = colors.HexColor("#eef4fa")
+    borda = colors.HexColor("#d4e0ec")
+
+    estilo_titulo = ParagraphStyle(
+        "TituloEstresse",
+        parent=estilos["Title"],
+        fontSize=16,
+        leading=20,
+        textColor=navy,
+        spaceAfter=6,
+    )
+    estilo_sub = ParagraphStyle(
+        "SubEstresse",
+        parent=estilos["Heading2"],
+        fontSize=12,
+        leading=15,
+        textColor=navy,
+        spaceBefore=10,
+        spaceAfter=6,
+    )
+    estilo_texto = ParagraphStyle(
+        "TextoEstresse",
+        parent=estilos["Normal"],
+        fontSize=9.5,
+        leading=13,
+        textColor=colors.HexColor("#23364d"),
+    )
+    estilo_cel = ParagraphStyle(
+        "CelulaEstresse",
+        parent=estilo_texto,
+        fontSize=8.5,
+        leading=11,
+    )
+    estilo_cel_bold = ParagraphStyle(
+        "CelulaEstresseBold",
+        parent=estilo_cel,
+        fontName="Helvetica-Bold",
+        textColor=navy,
+    )
+    estilo_cab = ParagraphStyle(
+        "CabecalhoEstresse",
+        parent=estilo_cel,
+        fontName="Helvetica-Bold",
+        textColor=colors.white,
+    )
+
+    def p(texto, estilo=estilo_texto):
+        return Paragraph(escape(str(texto)), estilo)
+
+    cenario = dados.get("cenario") if isinstance(dados.get("cenario"), dict) else {}
+    resultado = dados.get("resultado") if isinstance(dados.get("resultado"), dict) else {}
+    empresa = str(dados.get("empresa") or "N/D").strip()
+    responsabilidade = str(servidor.get("responsabilidade") or ("Processamento de IA" if modo == "IA" else "NVR")).strip()
+    modelo = str(servidor.get("modelo") or "").strip()
+    solicitante = str(dados.get("solicitante") or "").strip()
+    gerado_em = str(dados.get("gerado_em") or "").strip()
+    if gerado_em:
+        try:
+            dt = datetime.fromisoformat(gerado_em.replace("Z", "+00:00"))
+            gerado_txt = dt.astimezone().strftime("%d/%m/%Y %H:%M:%S")
+        except ValueError:
+            gerado_txt = gerado_em
+    else:
+        gerado_txt = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+    status_geral = str(resultado.get("status_label") or resultado.get("status") or "N/D")
+    gargalo = str(resultado.get("gargalo") or "N/D")
+
+    elementos = [
+        p(f"RELATÓRIO DO SIMULADOR DE ESTRESSE - {hostname}", estilo_titulo),
+        Spacer(1, 4),
+    ]
+
+    # 1. Identificação do cenário
+    elementos.append(p("1. Identificação do cenário", estilo_sub))
+    linhas_id = [
+        [p("Campo", estilo_cab), p("Informação", estilo_cab)],
+        [p("Empresa", estilo_cel_bold), p(empresa, estilo_cel)],
+        [p("Servidor de referência", estilo_cel_bold), p(hostname, estilo_cel)],
+        [p("Modo / Responsabilidade", estilo_cel_bold), p(f"{modo} ({responsabilidade})", estilo_cel)],
+    ]
+    if modelo:
+        linhas_id.append([p("Modelo do servidor", estilo_cel_bold), p(modelo, estilo_cel)])
+    if solicitante:
+        linhas_id.append([p("Solicitante", estilo_cel_bold), p(solicitante, estilo_cel)])
+    linhas_id.extend([
+        [p("Gerado em", estilo_cel_bold), p(gerado_txt, estilo_cel)],
+        [p("Status geral projetado", estilo_cel_bold), p(status_geral, estilo_cel)],
+        [p("Gargalo principal", estilo_cel_bold), p(gargalo, estilo_cel)],
+    ])
+    t_id = Table(linhas_id, colWidths=[52 * mm, 126 * mm], repeatRows=1)
+    t_id.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), navy),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, claro]),
+        ("GRID", (0, 0), (-1, -1), 0.4, borda),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    elementos.extend([t_id, Spacer(1, 10)])
+
+    # 2. Configuração da operação projetada
+    elementos.append(p("2. Configuração da operação projetada", estilo_sub))
+    if modo == "IA":
+        linhas_cen = [
+            [p("Parâmetro", estilo_cab), p("Valor", estilo_cab)],
+            [p("Equipamentos equivalentes", estilo_cel_bold), p(_fmt_num_pt(cenario.get("equipamentos"), 0), estilo_cel)],
+            [p("Taxa atual por equipamento", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('taxa_atual_pessoas_min'), 0)} pessoas/min", estilo_cel)],
+            [p("Taxa adicional por equipamento", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('taxa_adicional_pessoas_min'), 0)} pessoas/min", estilo_cel)],
+            [p("Taxa projetada por equipamento", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('taxa_projetada_pessoas_min'), 0)} pessoas/min", estilo_cel)],
+            [p("Taxa projetada no conjunto", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('taxa_projetada_total_pessoas_min'), 0)} pessoas/min", estilo_cel)],
+            [p("Benchmark por equipamento", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('benchmark_pessoas_min'), 0)} pessoas/min", estilo_cel)],
+            [p("Benchmark no conjunto", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('benchmark_total_pessoas_min'), 0)} pessoas/min", estilo_cel)],
+            [p("Retenção de artefatos de IA", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('retencao_dias'), 0)} dias", estilo_cel)],
+            [p("CPU total / RAM / Disco IA", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('cpu_cores_total'), 0)} núcleos · {_fmt_num_pt(cenario.get('ram_total_gb'), 0)} GB · {_fmt_num_pt(cenario.get('armazenamento_total_tb'), 2)} TB", estilo_cel)],
+            [p("Margem de segurança", estilo_cel_bold), p(_fmt_pct_pt(cenario.get("margem_seguranca_pct"), 1), estilo_cel)],
+            [p("Fonte do benchmark", estilo_cel_bold), p(cenario.get("fonte_benchmark") or "N/D", estilo_cel)],
+        ]
+    else:
+        canais_por_eq = cenario.get("canais_nominais_por_equipamento")
+        canais_totais = cenario.get("canais_nominais_totais")
+        canais_disp = cenario.get("canais_disponiveis")
+        linhas_cen = [
+            [p("Parâmetro", estilo_cab), p("Valor", estilo_cab)],
+            [p("Equipamentos equivalentes", estilo_cel_bold), p(_fmt_num_pt(cenario.get("equipamentos"), 0), estilo_cel)],
+            [p("Câmeras por equipamento (atual / adicional / projetado)", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('cameras_atuais_por_equipamento'), 0)} / +{_fmt_num_pt(cenario.get('cameras_adicionais_por_equipamento'), 0)} / {_fmt_num_pt(cenario.get('cameras_projetadas_por_equipamento'), 0)}", estilo_cel)],
+            [p("Câmeras projetadas no conjunto", estilo_cel_bold), p(_fmt_num_pt(cenario.get("cameras_projetadas_totais"), 0), estilo_cel)],
+            [p("Capacidade nominal de canais IP", estilo_cel_bold), p(f"{_fmt_num_pt(canais_totais, 0)} canais ({_fmt_num_pt(canais_por_eq, 0)}/equip.) · Disponíveis: {_fmt_num_pt(canais_disp, 0)}", estilo_cel)],
+            [p("Operadores por equipamento (atual / adicional / projetado)", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('operadores_atuais_por_equipamento'), 0)} / +{_fmt_num_pt(cenario.get('operadores_adicionais_por_equipamento'), 0)} / {_fmt_num_pt(cenario.get('operadores_projetados_por_equipamento'), 0)}", estilo_cel)],
+            [p("Operadores projetados no conjunto", estilo_cel_bold), p(_fmt_num_pt(cenario.get("operadores_projetados_totais"), 0), estilo_cel)],
+            [p("Perfil de hardware", estilo_cel_bold), p(f"CPU {_fmt_num_pt(cenario.get('cpu_cores_total'), 0)} núcleos · RAM {_fmt_num_pt(cenario.get('ram_total_gb'), 0)} GB · Disco {_fmt_num_pt(cenario.get('armazenamento_total_tb'), 2)} TB", estilo_cel)],
+            [p("Rede RX / TX · Retenção · Margem", estilo_cel_bold), p(f"{_fmt_num_pt(cenario.get('rede_rx_mbps'), 0)} / {_fmt_num_pt(cenario.get('rede_tx_mbps'), 0)} Mbps · {_fmt_num_pt(cenario.get('retencao_dias'), 0)} dias · {_fmt_pct_pt(cenario.get('margem_seguranca_pct'), 1)}", estilo_cel)],
+            [p("Fonte do benchmark", estilo_cel_bold), p(cenario.get("fonte_benchmark") or "N/D", estilo_cel)],
+        ]
+    t_cen = Table(linhas_cen, colWidths=[64 * mm, 114 * mm], repeatRows=1)
+    t_cen.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), navy),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, claro]),
+        ("GRID", (0, 0), (-1, -1), 0.4, borda),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    elementos.extend([t_cen, Spacer(1, 10)])
+
+    # 3. Resultados por componente
+    elementos.append(p("3. Resultados por componente (Atual x Projetado)", estilo_sub))
+    linhas_met = [[
+        p("Componente", estilo_cab),
+        p("Atual", estilo_cab),
+        p("Projetado", estilo_cab),
+        p("Alerta", estilo_cab),
+        p("Crítico", estilo_cab),
+        p("Capac./Equip.", estilo_cab),
+        p("Status", estilo_cab),
+        p("Detalhes", estilo_cab),
+    ]]
+    for m in metricas:
+        if not isinstance(m, dict):
+            continue
+        cap_val = m.get("capacidade")
+        cap_un = str(m.get("unidade_capacidade") or ("pessoas/min" if modo == "IA" else "câmeras")).strip()
+        cap_txt = f"{_fmt_num_pt(cap_val, 1 if modo == 'IA' else 0)} {cap_un}" if cap_val is not None else "N/D"
+        linhas_met.append([
+            p(m.get("rotulo") or m.get("chave") or "N/D", estilo_cel_bold),
+            p(_fmt_pct_pt(m.get("atual"), 1), estilo_cel),
+            p(_fmt_pct_pt(m.get("projetado"), 1), estilo_cel),
+            p(_fmt_pct_pt(m.get("limite_alerta"), 1), estilo_cel),
+            p(_fmt_pct_pt(m.get("limite_critico"), 1), estilo_cel),
+            p(cap_txt, estilo_cel),
+            p(m.get("status_label") or m.get("status") or "N/D", estilo_cel),
+            p(m.get("detalhe") or "-", estilo_cel),
+        ])
+    t_met = Table(
+        linhas_met,
+        colWidths=[25 * mm, 16 * mm, 18 * mm, 15 * mm, 15 * mm, 24 * mm, 22 * mm, 43 * mm],
+        repeatRows=1,
+    )
+    t_met.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), navy),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, claro]),
+        ("GRID", (0, 0), (-1, -1), 0.4, borda),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 4),
+    ]))
+    elementos.extend([t_met, Spacer(1, 10)])
+
+    # 4. Leitura do risco e dimensionamento
+    elementos.append(p("4. Leitura do risco e dimensionamento", estilo_sub))
+    diagnostico = resultado.get("diagnostico") or "Sem diagnóstico disponível."
+    elementos.append(p(f"Diagnóstico: {diagnostico}", estilo_texto))
+    elementos.append(Spacer(1, 4))
+
+    if resultado.get("distribuicao"):
+        elementos.append(p(f"Distribuição no conjunto: {resultado['distribuicao']}", estilo_texto))
+        elementos.append(Spacer(1, 4))
+
+    resumo_frota = []
+    if resultado.get("equipamentos_necessarios") is not None:
+        resumo_frota.append(f"Equipamentos necessários: {_fmt_num_pt(resultado.get('equipamentos_necessarios'), 0)}")
+    if modo == "IA" and resultado.get("folga_operacional_pessoas_min") is not None:
+        resumo_frota.append(f"Folga operacional do conjunto: {_fmt_num_pt(resultado.get('folga_operacional_pessoas_min'), 1)} pessoas/min")
+    elif modo == "NVR":
+        if resultado.get("capacidade_restante_cameras") is not None:
+            resumo_frota.append(f"Capacidade restante: {_fmt_num_pt(resultado.get('capacidade_restante_cameras'), 0)} câmeras")
+        if resultado.get("capacidade_operadores_conjunto") is not None:
+            resumo_frota.append(f"Capacidade estimada no conjunto: {_fmt_num_pt(resultado.get('capacidade_operadores_conjunto'), 0)} operadores")
+    if resumo_frota:
+        elementos.append(p(" | ".join(resumo_frota), estilo_texto))
+        elementos.append(Spacer(1, 4))
+
+    expansoes = resultado.get("expansoes") if isinstance(resultado.get("expansoes"), list) else []
+    if expansoes:
+        itens_exp = ", ".join(
+            f"{e.get('recurso')}: +{_fmt_num_pt(e.get('adicional'), 2)} {e.get('unidade') or ''}".strip()
+            for e in expansoes
+            if isinstance(e, dict)
+        )
+        elementos.append(p(f"Expansão de hardware estimada: {itens_exp}.", estilo_texto))
+    elif resultado.get("resumo_expansao"):
+        elementos.append(p(resultado["resumo_expansao"], estilo_texto))
+    else:
+        elementos.append(p("Não há expansão de hardware estimada para este cenário.", estilo_texto))
+    elementos.append(Spacer(1, 10))
+
+    # 5. Nota técnica
+    elementos.append(p("5. Nota técnica", estilo_sub))
+    elementos.append(
+        p(
+            "Este relatório reflete a última telemetria coletada para o servidor selecionado combinada "
+            "ao perfil técnico e aos limites cadastrados no Optikus no momento da simulação.",
+            estilo_texto,
+        )
+    )
+
+    doc.build(elementos)
+    arquivo.seek(0)
+    return arquivo, nome_arquivo
+
+
+def montar_comentario_slack_estresse(dados):
+    servidor = dados.get("servidor") or {}
+    cenario = dados.get("cenario") or {}
+    resultado = dados.get("resultado") or {}
+    modo = str(dados.get("modo") or "NVR").strip().upper()
+    hostname = servidor.get("hostname") or "N/D"
+    empresa = dados.get("empresa") or "N/D"
+    status_label = resultado.get("status_label") or resultado.get("status") or "N/D"
+    gargalo = resultado.get("gargalo") or "N/D"
+    diagnostico = resultado.get("diagnostico") or ""
+
+    if modo == "IA":
+        carga_txt = (
+            f"{_fmt_num_pt(cenario.get('taxa_projetada_total_pessoas_min'), 0)} pessoas/min "
+            f"({_fmt_num_pt(cenario.get('equipamentos'), 0)} equip.)"
+        )
+    else:
+        carga_txt = (
+            f"{_fmt_num_pt(cenario.get('cameras_projetadas_totais'), 0)} câmeras · "
+            f"{_fmt_num_pt(cenario.get('operadores_projetados_totais'), 0)} operadores "
+            f"({_fmt_num_pt(cenario.get('equipamentos'), 0)} equip.)"
+        )
+
+    linhas = [
+        f"*Relatório do Simulador de Estresse — {hostname}*",
+        f"*Empresa:* {empresa} | *Modo:* {modo} | *Status:* {status_label}",
+        f"*Operação projetada:* {carga_txt} | *Gargalo:* {gargalo}",
+    ]
+    if diagnostico:
+        linhas.append(f"*Diagnóstico:* {diagnostico}")
+    return "\n".join(linhas)
+
+
+def enviar_relatorio_estresse_slack(dados):
+    arquivo, nome_arquivo = gerar_relatorio_estresse_pdf(dados)
+    try:
+        token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("Configure SLACK_BOT_TOKEN no arquivo .env do coleta-dados-python.")
+
+        from slack_sdk import WebClient
+        from slack_sdk.errors import SlackApiError
+
+        cliente = WebClient(token=token, timeout=30)
+        canal_id = resolver_canal_relatorio_estresse(cliente)
+        arquivo.seek(0)
+        try:
+            cliente.files_upload_v2(
+                channel=canal_id,
+                file=arquivo,
+                filename=nome_arquivo,
+                title=nome_arquivo,
+                initial_comment=montar_comentario_slack_estresse(dados),
+            )
+        except SlackApiError as erro:
+            raise RuntimeError(f"Falha ao enviar o PDF ao Slack: {erro}") from erro
+    finally:
+        arquivo.close()
+
+    print(f"[RELATORIO-ESTRESSE] Relatório '{nome_arquivo}' enviado para o canal {canal_id} no Slack.")
+    return {
+        "ok": True,
+        "mensagem": "Relatório enviado para o canal #relatorio-estresse no Slack.",
+        "arquivo": nome_arquivo,
+        "canal": canal_id,
+    }
+
+
+def criar_servidor_relatorio_estresse(host=None, port=None):
+    host_bind = host if host is not None else RELATORIO_ESTRESSE_HOST
+    porta_bind = int(RELATORIO_ESTRESSE_PORT if port is None else port)
+
+    class RelatorioEstresseHandler(BaseHTTPRequestHandler):
+        def _responder_json(self, status, payload):
+            corpo = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(corpo)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+            self.wfile.write(corpo)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self):
+            caminho = self.path.split("?", 1)[0]
+            if caminho == "/health":
+                self._responder_json(200, {"ok": True, "servico": "relatorio-estresse"})
+                return
+            self._responder_json(404, {"ok": False, "erro": "Rota não encontrada."})
+
+        def do_POST(self):
+            caminho = self.path.split("?", 1)[0]
+            if caminho != "/relatorio-estresse":
+                self._responder_json(404, {"ok": False, "erro": "Rota não encontrada."})
+                return
+
+            try:
+                tamanho = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._responder_json(400, {"ok": False, "erro": "Cabeçalho Content-Length inválido."})
+                return
+
+            if tamanho <= 0:
+                self._responder_json(400, {"ok": False, "erro": "Corpo da requisição vazio."})
+                return
+            if tamanho > LIMITE_PAYLOAD_ESTRESSE_BYTES:
+                self._responder_json(413, {"ok": False, "erro": "Payload acima do limite permitido."})
+                return
+
+            try:
+                bruto = self.rfile.read(tamanho)
+                dados = json.loads(bruto.decode("utf-8"))
+                resultado = enviar_relatorio_estresse_slack(dados)
+                self._responder_json(200, resultado)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as erro:
+                self._responder_json(400, {"ok": False, "erro": str(erro)})
+            except Exception as erro:
+                print(f"[RELATORIO-ESTRESSE] Erro ao processar envio ao Slack: {erro}")
+                self._responder_json(500, {"ok": False, "erro": str(erro)})
+
+        def log_message(self, format, *args):
+            print("[RELATORIO-ESTRESSE]", format % args)
+
+    return ThreadingHTTPServer((host_bind, porta_bind), RelatorioEstresseHandler)
+
+
+def iniciar_servidor_relatorio_estresse(host=None, port=None):
+    servidor = criar_servidor_relatorio_estresse(host, port)
+    endereco, porta = servidor.server_address
+    print(f"[RELATORIO-ESTRESSE] Bot aguardando envios do Simulador de Estresse em http://{endereco}:{porta}/relatorio-estresse")
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[RELATORIO-ESTRESSE] Serviço encerrado pelo usuário.")
+    finally:
+        servidor.server_close()
+
 def executar_coletor(codigo, nome):
     contexto = {"__name__": "optikus_coletor", "__file__": __file__}
     exec(compile(codigo, nome, "exec"), contexto)
@@ -2004,7 +2504,7 @@ def executar_coletor(codigo, nome):
 def iniciar_coletores():
     processos = []
     try:
-        for modo in ("--geral", "--cpu"):
+        for modo in ("--geral", "--cpu", "--relatorio-estresse"):
             processos.append(subprocess.Popen([sys.executable, os.path.abspath(__file__), modo]))
         for processo in processos:
             processo.wait()
@@ -2029,7 +2529,9 @@ if __name__ == "__main__":
         executar_coletor(COLETOR_GERAL, "Script_Capturas.py")
     elif sys.argv[1:] == ["--cpu"]:
         executar_coletor(COLETOR_CPU, "Coletor_CPU.py")
+    elif sys.argv[1:] == ["--relatorio-estresse"]:
+        iniciar_servidor_relatorio_estresse()
     elif not sys.argv[1:]:
         sys.exit(iniciar_coletores())
     else:
-        sys.exit("Uso: python Optikus_Coletor_Unificado.py [--geral | --cpu]")
+        sys.exit("Uso: python Coleta_metricas.py [--geral | --cpu | --relatorio-estresse]")
